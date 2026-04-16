@@ -1,0 +1,894 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>NeuroBug Evolution - 神经虫进化</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #1a1a1a; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: white; }
+        canvas { display: block; }
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+        #controls { position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,0.7); padding: 15px; border-radius: 8px; pointer-events: auto; max-width: 300px; }
+        #brain-editor { position: absolute; top: 0; right: 0; width: 400px; height: 100%; background: rgba(20, 20, 30, 0.95); border-left: 2px solid #444; transform: translateX(100%); transition: transform 0.3s; pointer-events: auto; display: flex; flex-direction: column; }
+        #brain-editor.active { transform: translateX(0); }
+        h2, h3 { margin: 0 0 10px 0; color: #00ffcc; font-size: 16px; text-transform: uppercase; letter-spacing: 1px; }
+        .stat-row { display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 12px; color: #aaa; }
+        .stat-val { color: white; font-weight: bold; }
+        button { background: #00ffcc; color: #000; border: none; padding: 8px 12px; margin: 5px 0; cursor: pointer; font-weight: bold; width: 100%; border-radius: 4px; transition: 0.2s; }
+        button:hover { background: #fff; }
+        button.danger { background: #ff4444; color: white; }
+        button.danger:hover { background: #ff6666; }
+        #editor-canvas { background: #000; flex-grow: 1; border-top: 1px solid #333; border-bottom: 1px solid #333; cursor: crosshair; }
+        .node-info { padding: 10px; font-size: 12px; color: #ccc; }
+        .legend { display: flex; gap: 10px; font-size: 10px; margin-top: 5px; }
+        .dot { width: 10px; height: 10px; display: inline-block; border-radius: 50%; }
+        #msg-area { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,0.8); padding: 10px 20px; border-radius: 20px; color: #fff; font-size: 14px; opacity: 0; transition: opacity 0.5s; }
+    </style>
+</head>
+<body>
+
+<canvas id="gameCanvas"></canvas>
+
+<div id="ui-layer">
+    <div id="controls">
+        <h2>NeuroBug Evolution</h2>
+        <div class="stat-row"><span>种群数量:</span> <span id="stat-pop" class="stat-val">0</span></div>
+        <div class="stat-row"><span>平均代数:</span> <span id="stat-gen" class="stat-val">0</span></div>
+        <div class="stat-row"><span>环境状态:</span> <span id="stat-env" class="stat-val">正常</span></div>
+        <hr style="border-color: #333; margin: 10px 0;">
+        <p style="font-size: 12px; color: #888;">点击屏幕上的生物进行编辑。<br>喂食可增加脑容量上限。</p>
+        <button onclick="game.togglePause()" id="btn-pause">暂停/继续</button>
+        <button onclick="game.triggerRain()">人工降雨 (促进植物)</button>
+        <button onclick="game.spawnFood()" class="danger">投放大量食物</button>
+    </div>
+
+    <div id="brain-editor">
+        <div style="padding: 15px; border-bottom: 1px solid #333; display:flex; justify-content:space-between; align-items:center;">
+            <h3>大脑编辑器</h3>
+            <button onclick="ui.closeEditor()" style="width: auto; padding: 4px 8px; margin:0; background:#555; color:white;">×</button>
+        </div>
+        <div class="node-info" id="selected-node-info">未选择节点</div>
+        <div style="padding: 0 15px; display:flex; gap:5px;">
+            <button onclick="editor.addNeuron()" style="font-size:10px;">+ 神经元</button>
+            <button onclick="editor.deleteSelected()" class="danger" style="font-size:10px;">删除选中</button>
+        </div>
+        <div style="padding: 0 15px; margin-top:5px; font-size:11px; color:#888;">
+            当前脑容量: <span id="brain-cap-used">0</span> / <span id="brain-cap-max">0</span>
+            <div style="background:#333; height:4px; margin-top:2px; border-radius:2px;"><div id="brain-bar" style="width:0%; background:#00ffcc; height:100%; border-radius:2px;"></div></div>
+        </div>
+        <canvas id="editor-canvas"></canvas>
+        <div style="padding: 10px; font-size: 11px; color: #666;">
+            <strong>操作指南:</strong><br>
+            • 拖拽节点移动<br>
+            • 按住 Shift + 拖拽两点之间创建连接<br>
+            • 点击连接线调整权重 (-1 到 1)<br>
+            • 绿色: 兴奋信号, 红色: 抑制信号
+        </div>
+    </div>
+
+    <div id="msg-area">提示信息</div>
+</div>
+
+<script>
+/**
+ * 核心游戏逻辑
+ */
+
+// 配置常量
+const CONFIG = {
+    width: window.innerWidth,
+    height: window.innerHeight,
+    baseEnergy: 100,
+    startBrainNodes: 4, // 初始免费节点
+    brainCostPerNode: 50, // 每增加一个节点需要的能量积分
+    mutationRate: 0.1,
+};
+
+// 工具函数
+const rand = (min, max) => Math.random() * (max - min) + min;
+const dist = (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1);
+
+// 神经网络类
+class NeuralNetwork {
+    constructor(inputsCount, outputsCount) {
+        this.inputs = inputsCount;
+        this.outputs = outputsCount;
+        this.nodes = []; // {x, y, type: 'input'|'hidden'|'output', value, bias}
+        this.connections = []; // {from, to, weight}
+        
+        // 初始化基础结构
+        this.initBasicStructure();
+    }
+
+    initBasicStructure() {
+        // 创建输入节点 (固定位置在左侧)
+        const inputNames = ['视力(前)', '视力(左)', '视力(右)', '饥饿度', '随机噪点'];
+        for(let i=0; i<this.inputs; i++) {
+            this.nodes.push({
+                id: `in_${i}`,
+                type: 'input',
+                x: 20,
+                y: 50 + i * 40,
+                label: inputNames[i] || `In ${i}`,
+                value: 0
+            });
+        }
+
+        // 创建输出节点 (固定位置在右侧)
+        const outputNames = ['加速', '左转', '右转', '攻击/吃'];
+        for(let i=0; i<this.outputs; i++) {
+            this.nodes.push({
+                id: `out_${i}`,
+                type: 'output',
+                x: 360,
+                y: 50 + i * 40,
+                label: outputNames[i] || `Out ${i}`,
+                value: 0
+            });
+        }
+    }
+
+    addHiddenNode(x, y) {
+        const id = `h_${Date.now()}_${Math.random()}`;
+        this.nodes.push({
+            id: id,
+            type: 'hidden',
+            x: x,
+            y: y,
+            label: 'N',
+            value: 0,
+            bias: rand(-0.5, 0.5)
+        });
+        return id;
+    }
+
+    addConnection(fromId, toId, weight) {
+        // 防止重复和自连
+        if (fromId === toId) return;
+        if (this.connections.find(c => c.from === fromId && c.to === toId)) return;
+        
+        this.connections.push({ from: fromId, to: toId, weight: weight || rand(-1, 1) });
+    }
+
+    // 前向传播计算
+    compute(inputValues) {
+        // 1. 设置输入值
+        let inputIdx = 0;
+        this.nodes.forEach(n => {
+            if (n.type === 'input') {
+                n.value = inputValues[inputIdx++] || 0;
+            } else {
+                n.value = 0; // 重置非输入节点
+            }
+        });
+
+        // 2. 简单的拓扑排序或迭代计算 (这里简化为多次迭代传播以处理循环)
+        // 实际游戏中通常要求无环图 (DAG)，但为了灵活性我们做几次松弛
+        for (let iter = 0; iter < 3; iter++) {
+            this.nodes.forEach(target => {
+                if (target.type === 'input') return;
+
+                let sum = target.bias || 0;
+                this.connections.forEach(conn => {
+                    if (conn.to === target.id) {
+                        const sourceNode = this.nodes.find(n => n.id === conn.from);
+                        if (sourceNode) {
+                            sum += sourceNode.value * conn.weight;
+                        }
+                    }
+                });
+                // 激活函数 Tanh
+                target.value = Math.tanh(sum);
+            });
+        }
+
+        // 3. 获取输出
+        const results = [];
+        this.nodes.forEach(n => {
+            if (n.type === 'output') results.push(n.value);
+        });
+        return results;
+    }
+
+    getNodeCount() {
+        return this.nodes.filter(n => n.type !== 'input').length; // 只算可编辑的节点成本? 或者全部
+        // 为了游戏性，我们限制总节点数（除了固定的输入输出）
+        return this.nodes.length; 
+    }
+}
+
+// 生物类
+class Bug {
+    constructor(x, y, dna = null) {
+        this.x = x;
+        this.y = y;
+        this.angle = rand(0, Math.PI * 2);
+        this.velocity = 0;
+        this.maxSpeed = 3;
+        this.radius = 8;
+        this.energy = CONFIG.baseEnergy;
+        this.maxEnergy = 200;
+        this.age = 0;
+        this.generation = dna ? dna.generation + 1 : 1;
+        this.dead = false;
+        this.color = dna ? dna.color : `hsl(${rand(0, 360)}, 70%, 50%)`;
+        
+        // 大脑
+        // 输入: 5, 输出: 4
+        this.brain = dna ? this.mutateBrain(dna.brain) : new NeuralNetwork(5, 4);
+        
+        // 进化属性
+        this.brainCapacity = dna ? dna.brainCapacity + CONFIG.startBrainNodes : CONFIG.startBrainNodes;
+        this.score = 0; // 用于衡量成功程度，决定能否扩容
+    }
+
+    mutateBrain(parentBrain) {
+        // 深拷贝
+        const newBrain = new NeuralNetwork(parentBrain.inputs, parentBrain.outputs);
+        newBrain.nodes = JSON.parse(JSON.stringify(parentBrain.nodes));
+        newBrain.connections = JSON.parse(JSON.stringify(parentBrain.connections));
+
+        // 变异逻辑
+        if (Math.random() < CONFIG.mutationRate) {
+            // 变异权重
+            newBrain.connections.forEach(c => {
+                if (Math.random() < 0.2) c.weight += rand(-0.2, 0.2);
+                if (c.weight > 1) c.weight = 1;
+                if (c.weight < -1) c.weight = -1;
+            });
+        }
+        
+        if (Math.random() < CONFIG.mutationRate * 0.5) {
+             // 变异偏置
+             newBrain.nodes.forEach(n => {
+                 if(n.type === 'hidden' && Math.random() < 0.2) n.bias += rand(-0.2, 0.2);
+             });
+        }
+
+        return newBrain;
+    }
+
+    update(entities, plants) {
+        if (this.dead) return;
+
+        this.age++;
+        this.energy -= 0.15; // 基础代谢
+        if (this.energy <= 0) {
+            this.die();
+            return;
+        }
+
+        // 1. 感知环境
+        const inputs = this.sense(entities, plants);
+
+        // 2. 大脑思考
+        const outputs = this.brain.compute(inputs);
+
+        // 3. 执行动作
+        // Output 0: Speed target (0 to 1)
+        // Output 1: Turn Left (-1 to 0)
+        // Output 2: Turn Right (0 to 1)
+        // Output 3: Attack/Eat
+        
+        const targetSpeed = (outputs[0] + 1) / 2 * this.maxSpeed;
+        const turnForce = (outputs[2] - outputs[1]) * 0.2; // Right - Left
+        
+        this.angle += turnForce;
+        
+        // 惯性移动
+        this.velocity += (targetSpeed - this.velocity) * 0.1;
+        this.x += Math.cos(this.angle) * this.velocity;
+        this.y += Math.sin(this.angle) * this.velocity;
+
+        // 边界反弹
+        if (this.x < 0 || this.x > CONFIG.width) { this.angle = Math.PI - this.angle; this.x = Math.max(0, Math.min(CONFIG.width, this.x)); }
+        if (this.y < 0 || this.y > CONFIG.height) { this.angle = -this.angle; this.y = Math.max(0, Math.min(CONFIG.height, this.y)); }
+
+        // 4. 交互 (吃植物 或 攻击其他虫子)
+        const action = outputs[3]; // -1 to 1
+        if (action > 0.8) {
+            this.tryInteract(entities, plants);
+        }
+    }
+
+    sense(entities, plants) {
+        // 简化视野：只看前方扇形
+        const viewDist = 100;
+        const viewAngle = Math.PI / 3;
+
+        let foodLeft = 0, foodRight = 0, foodFront = 0;
+        let enemyFront = 0;
+        
+        // 寻找最近的植物
+        let closestPlant = null;
+        let minDist = Infinity;
+        
+        for (let p of plants) {
+            if (p.dead) continue;
+            const d = dist(this.x, this.y, p.x, p.y);
+            if (d < viewDist && d < minDist) {
+                // 计算相对角度
+                const angleToPlant = Math.atan2(p.y - this.y, p.x - this.x);
+                let relAngle = angleToPlant - this.angle;
+                // 规范化角度到 -PI ~ PI
+                while (relAngle <= -Math.PI) relAngle += Math.PI*2;
+                while (relAngle > Math.PI) relAngle -= Math.PI*2;
+
+                if (Math.abs(relAngle) < viewAngle) {
+                    minDist = d;
+                    closestPlant = { d, relAngle };
+                }
+            }
+        }
+
+        if (closestPlant) {
+            const normDist = 1 - (closestPlant.d / viewDist);
+            if (closestPlant.relAngle < -0.3) foodLeft = normDist;
+            else if (closestPlant.relAngle > 0.3) foodRight = normDist;
+            else foodFront = normDist;
+        }
+
+        // 饥饿感 (0 = 饱, 1 = 饿死)
+        const hunger = 1 - (this.energy / this.maxEnergy);
+
+        return [foodFront, foodLeft, foodRight, hunger, Math.random()];
+    }
+
+    tryInteract(entities, plants) {
+        // 吃植物
+        for (let p of plants) {
+            if (!p.dead && dist(this.x, this.y, p.x, p.y) < this.radius + p.radius) {
+                p.dead = true;
+                this.energy = Math.min(this.maxEnergy, this.energy + 40);
+                this.score += 10;
+                this.checkEvolution();
+                return;
+            }
+        }
+        
+        // 攻击同类 (简单模拟：如果能量极低且对方弱小，尝试攻击)
+        // 为了简化，本版本主要侧重吃植物生存，攻击逻辑可作为扩展
+        /*
+        for (let e of entities) {
+            if (e !== this && !e.dead && dist(this.x, this.y, e.x, e.y) < this.radius + e.radius) {
+                if (this.energy < e.energy) {
+                    // 攻击失败反伤
+                    this.energy -= 10;
+                } else {
+                    // 捕食成功
+                    e.die();
+                    this.energy = Math.min(this.maxEnergy, this.energy + e.energy * 0.8);
+                    this.score += 50;
+                    this.checkEvolution();
+                }
+            }
+        }
+        */
+    }
+
+    checkEvolution() {
+        // 如果分数足够高，增加脑容量
+        if (this.score >= CONFIG.brainCostPerNode && this.brain.nodes.length < this.brainCapacity + 10) {
+            this.score -= CONFIG.brainCostPerNode;
+            // 这里不自动加节点，而是让玩家手动加，但解锁上限
+            // 为了自动化演示，我们可以偶尔自动加一个随机节点作为奖励，或者提示玩家
+            ui.showMessage("进化点数已获取！可在编辑器中扩展大脑。");
+        }
+    }
+
+    die() {
+        this.dead = true;
+        // 死亡后变成肥料（简化为直接消失或生成一个小植物）
+        if (Math.random() < 0.3) {
+            game.plants.push(new Plant(this.x, this.y, true));
+        }
+    }
+
+    draw(ctx) {
+        if (this.dead) return;
+        ctx.save();
+        ctx.translate(this.x, this.y);
+        ctx.rotate(this.angle);
+        
+        // 身体
+        ctx.fillStyle = this.color;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, this.radius * 1.5, this.radius, 0, 0, Math.PI * 2);
+        ctx.fill();
+        
+        // 眼睛
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(8, -4, 3, 0, Math.PI*2);
+        ctx.arc(8, 4, 3, 0, Math.PI*2);
+        ctx.fill();
+
+        // 能量条
+        ctx.rotate(-this.angle); // 恢复水平
+        ctx.fillStyle = 'red';
+        ctx.fillRect(-10, -15, 20, 3);
+        ctx.fillStyle = '#0f0';
+        ctx.fillRect(-10, -15, 20 * (this.energy / this.maxEnergy), 3);
+
+        ctx.restore();
+        
+        // 选中效果
+        if (ui.selectedBug === this) {
+            ctx.strokeStyle = '#00ffcc';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(this.x, this.y, this.radius + 5, 0, Math.PI*2);
+            ctx.stroke();
+        }
+    }
+}
+
+// 植物类
+class Plant {
+    constructor(x, y, isMature = false) {
+        this.x = x || rand(0, CONFIG.width);
+        this.y = y || rand(0, CONFIG.height);
+        this.radius = 0;
+        this.maxRadius = isMature ? 8 : rand(3, 6);
+        this.growthRate = 0.1;
+        this.dead = false;
+        this.color = `hsl(${rand(80, 140)}, 60%, ${rand(30, 50)}%)`;
+    }
+
+    update() {
+        if (this.radius < this.maxRadius) {
+            this.radius += this.growthRate;
+        }
+    }
+
+    draw(ctx) {
+        if (this.dead) return;
+        ctx.fillStyle = this.color;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+        ctx.fill();
+    }
+}
+
+// 游戏主控制器
+class Game {
+    constructor() {
+        this.canvas = document.getElementById('gameCanvas');
+        this.ctx = this.canvas.getContext('2d');
+        this.resize();
+        
+        this.bugs = [];
+        this.plants = [];
+        this.paused = false;
+        
+        this.lastTime = 0;
+        this.rainTimer = 0;
+
+        this.initWorld();
+        
+        window.addEventListener('resize', () => this.resize());
+        
+        // 启动循环
+        requestAnimationFrame(t => this.loop(t));
+    }
+
+    resize() {
+        CONFIG.width = window.innerWidth;
+        CONFIG.height = window.innerHeight;
+        this.canvas.width = CONFIG.width;
+        this.canvas.height = CONFIG.height;
+    }
+
+    initWorld() {
+        // 初始种群
+        for (let i = 0; i < 10; i++) {
+            this.bugs.push(new Bug(rand(100, CONFIG.width-100), rand(100, CONFIG.height-100)));
+        }
+        // 初始植物
+        for (let i = 0; i < 50; i++) {
+            this.plants.push(new Plant());
+        }
+    }
+
+    triggerRain() {
+        ui.showMessage("人工降雨！植物生长加速。");
+        this.rainTimer = 200; // 持续帧数
+        document.getElementById('stat-env').innerText = "降雨中";
+        document.getElementById('stat-env').style.color = "#00ccff";
+    }
+
+    spawnFood() {
+        for(let i=0; i<20; i++) this.plants.push(new Plant());
+        ui.showMessage("投放了大量食物！");
+    }
+
+    togglePause() {
+        this.paused = !this.paused;
+        document.getElementById('btn-pause').innerText = this.paused ? "继续" : "暂停";
+        if (!this.paused && ui.selectedBug) {
+            ui.closeEditor();
+        }
+    }
+
+    loop(timestamp) {
+        const dt = timestamp - this.lastTime;
+        this.lastTime = timestamp;
+
+        if (!this.paused) {
+            this.update();
+        }
+        this.draw();
+
+        requestAnimationFrame(t => this.loop(t));
+    }
+
+    update() {
+        // 环境逻辑
+        if (this.rainTimer > 0) {
+            this.rainTimer--;
+            if (this.rainTimer <= 0) {
+                document.getElementById('stat-env').innerText = "正常";
+                document.getElementById('stat-env').style.color = "#fff";
+            }
+        } else if (Math.random() < 0.005) {
+            // 随机自然降雨
+            this.rainTimer = 300;
+            document.getElementById('stat-env').innerText = "降雨中";
+            document.getElementById('stat-env').style.color = "#00ccff";
+        }
+
+        // 植物生长
+        const growthMult = this.rainTimer > 0 ? 3 : 1;
+        this.plants.forEach(p => {
+            p.growthRate = 0.1 * growthMult;
+            p.update();
+        });
+        // 清理死植物并随机生成新种子
+        this.plants = this.plants.filter(p => !p.dead);
+        if (this.plants.length < 30 && Math.random() < 0.1) {
+            this.plants.push(new Plant());
+        }
+
+        // 生物更新
+        this.bugs.forEach(b => b.update(this.bugs, this.plants));
+        this.bugs = this.bugs.filter(b => !b.dead);
+
+        // 种群灭绝检查
+        if (this.bugs.length === 0) {
+            ui.showMessage("所有生物已灭绝！正在重新投放...");
+            setTimeout(() => {
+                for (let i = 0; i < 5; i++) this.bugs.push(new Bug(rand(0, CONFIG.width), rand(0, CONFIG.height)));
+            }, 2000);
+        }
+
+        // 更新UI统计
+        if (frameCount % 30 === 0) {
+            document.getElementById('stat-pop').innerText = this.bugs.length;
+            const avgGen = this.bugs.reduce((acc, b) => acc + b.generation, 0) / (this.bugs.length || 1);
+            document.getElementById('stat-gen').innerText = avgGen.toFixed(1);
+        }
+    }
+
+    draw() {
+        // 背景
+        this.ctx.fillStyle = '#1a1a1a';
+        this.ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
+
+        // 绘制网格 (装饰)
+        this.ctx.strokeStyle = '#222';
+        this.ctx.lineWidth = 1;
+        for(let x=0; x<CONFIG.width; x+=50) { this.ctx.beginPath(); this.ctx.moveTo(x,0); this.ctx.lineTo(x,CONFIG.height); this.ctx.stroke(); }
+        for(let y=0; y<CONFIG.height; y+=50) { this.ctx.beginPath(); this.ctx.moveTo(0,y); this.ctx.lineTo(CONFIG.width,y); this.ctx.stroke(); }
+
+        // 绘制植物
+        this.plants.forEach(p => p.draw(this.ctx));
+
+        // 绘制生物
+        this.bugs.forEach(b => b.draw(this.ctx));
+
+        // 绘制雨效
+        if (this.rainTimer > 0) {
+            this.ctx.strokeStyle = 'rgba(100, 100, 255, 0.3)';
+            this.ctx.lineWidth = 1;
+            for(let i=0; i<50; i++) {
+                const rx = Math.random() * CONFIG.width;
+                const ry = Math.random() * CONFIG.height;
+                this.ctx.beginPath();
+                this.ctx.moveTo(rx, ry);
+                this.ctx.lineTo(rx - 2, ry + 10);
+                this.ctx.stroke();
+            }
+        }
+    }
+}
+
+// UI 和 编辑器逻辑
+const ui = {
+    selectedBug: null,
+    editorOpen: false,
+    
+    openEditor: function(bug) {
+        this.selectedBug = bug;
+        document.getElementById('brain-editor').classList.add('active');
+        this.editorOpen = true;
+        game.paused = true;
+        document.getElementById('btn-pause').innerText = "继续";
+        editor.init(bug.brain, bug);
+    },
+
+    closeEditor: function() {
+        document.getElementById('brain-editor').classList.remove('active');
+        this.editorOpen = false;
+        this.selectedBug = null;
+        game.paused = false;
+        document.getElementById('btn-pause').innerText = "暂停";
+    },
+
+    showMessage: function(msg) {
+        const el = document.getElementById('msg-area');
+        el.innerText = msg;
+        el.style.opacity = 1;
+        setTimeout(() => el.style.opacity = 0, 3000);
+    }
+};
+
+const editor = {
+    canvas: null,
+    ctx: null,
+    brain: null,
+    bug: null,
+    draggingNode: null,
+    linkingStart: null,
+    selectedConnection: null,
+
+    init: function(brain, bug) {
+        this.brain = brain;
+        this.bug = bug;
+        this.canvas = document.getElementById('editor-canvas');
+        this.ctx = this.canvas.getContext('2d');
+        this.canvas.width = 400;
+        this.canvas.height = 400; // 固定高度或自适应
+        
+        this.updateInfo();
+        this.render();
+        
+        // 绑定事件
+        this.canvas.onmousedown = e => this.handleMouseDown(e);
+        this.canvas.onmousemove = e => this.handleMouseMove(e);
+        this.canvas.onmouseup = e => this.handleMouseUp(e);
+    },
+
+    updateInfo: function() {
+        const used = this.brain.nodes.length;
+        const max = this.bug.brainCapacity + 10; // 软上限
+        document.getElementById('brain-cap-used').innerText = used;
+        document.getElementById('brain-cap-max').innerText = max;
+        const pct = Math.min(100, (used / max) * 100);
+        document.getElementById('brain-bar').style.width = pct + '%';
+        
+        if (pct >= 100) {
+            document.getElementById('brain-bar').style.background = '#ff4444';
+        } else {
+            document.getElementById('brain-bar').style.background = '#00ffcc';
+        }
+    },
+
+    addNeuron: function() {
+        if (this.brain.nodes.length >= this.bug.brainCapacity + 10) {
+            ui.showMessage("脑容量不足！需要更多进食进化。");
+            return;
+        }
+        this.brain.addHiddenNode(200, 200);
+        this.updateInfo();
+        this.render();
+    },
+
+    deleteSelected: function() {
+        if (this.draggingNode) {
+            if (this.draggingNode.type === 'input' || this.draggingNode.type === 'output') {
+                ui.showMessage("不能删除输入/输出节点！");
+                return;
+            }
+            const id = this.draggingNode.id;
+            this.brain.nodes = this.brain.nodes.filter(n => n.id !== id);
+            this.brain.connections = this.brain.connections.filter(c => c.from !== id && c.to !== id);
+            this.draggingNode = null;
+            this.updateInfo();
+            this.render();
+        } else if (this.selectedConnection) {
+            this.brain.connections = this.brain.connections.filter(c => c !== this.selectedConnection);
+            this.selectedConnection = null;
+            this.render();
+        }
+    },
+
+    getMousePos: function(e) {
+        const rect = this.canvas.getBoundingClientRect();
+        return {
+            x: e.clientX - rect.left,
+            y: e.clientY - rect.top
+        };
+    },
+
+    handleMouseDown: function(e) {
+        const pos = this.getMousePos(e);
+        
+        // 检查是否点击了节点
+        const clickedNode = this.brain.nodes.find(n => dist(pos.x, pos.y, n.x, n.y) < 10);
+        
+        if (e.shiftKey && clickedNode) {
+            // 开始连线
+            this.linkingStart = clickedNode;
+        } else if (clickedNode) {
+            this.draggingNode = clickedNode;
+            document.getElementById('selected-node-info').innerText = `选中: ${clickedNode.label} (${clickedNode.type}) 值:${clickedNode.value.toFixed(2)}`;
+        } else {
+            // 检查是否点击了连线
+            let clickedConn = null;
+            // 简单的点到线段距离检测
+            for (let c of this.brain.connections) {
+                const n1 = this.brain.nodes.find(n=>n.id===c.from);
+                const n2 = this.brain.nodes.find(n=>n.id===c.to);
+                if (!n1 || !n2) continue;
+                
+                // 简化的距离检测
+                const d = distPointToSegment(pos.x, pos.y, n1.x, n1.y, n2.x, n2.y);
+                if (d < 5) {
+                    clickedConn = c;
+                    break;
+                }
+            }
+            
+            if (clickedConn) {
+                this.selectedConnection = clickedConn;
+                // 点击切换权重正负或大小
+                clickedConn.weight = clickedConn.weight > 0 ? -Math.abs(clickedConn.weight) : Math.abs(clickedConn.weight);
+                if(Math.abs(clickedConn.weight) < 0.1) clickedConn.weight = 0.5; // 循环切换
+            } else {
+                document.getElementById('selected-node-info').innerText = "未选择节点";
+                this.selectedConnection = null;
+            }
+        }
+        this.render();
+    },
+
+    handleMouseMove: function(e) {
+        if (this.draggingNode) {
+            const pos = this.getMousePos(e);
+            this.draggingNode.x = pos.x;
+            this.draggingNode.y = pos.y;
+            this.render();
+        }
+    },
+
+    handleMouseUp: function(e) {
+        if (this.linkingStart && this.draggingNode && this.linkingStart !== this.draggingNode) {
+            // 完成连线
+            this.brain.addConnection(this.linkingStart.id, this.draggingNode.id);
+            this.render();
+        }
+        this.linkingStart = null;
+        this.draggingNode = null;
+    },
+
+    render: function() {
+        if (!this.ctx) return;
+        this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+
+        // 绘制连线
+        this.brain.connections.forEach(c => {
+            const n1 = this.brain.nodes.find(n => n.id === c.from);
+            const n2 = this.brain.nodes.find(n => n.id === c.to);
+            if (!n1 || !n2) return;
+
+            this.ctx.beginPath();
+            this.ctx.moveTo(n1.x, n1.y);
+            this.ctx.lineTo(n2.x, n2.y);
+            
+            const isExcitatory = c.weight > 0;
+            this.ctx.strokeStyle = isExcitatory ? `rgba(0, 255, 204, ${Math.abs(c.weight)})` : `rgba(255, 68, 68, ${Math.abs(c.weight)})`;
+            this.ctx.lineWidth = Math.abs(c.weight) * 3 + 1;
+            this.ctx.stroke();
+
+            // 绘制权重文字
+            if (this.selectedConnection === c) {
+                this.ctx.fillStyle = '#fff';
+                this.ctx.font = '10px Arial';
+                this.ctx.fillText(c.weight.toFixed(2), (n1.x+n2.x)/2, (n1.y+n2.y)/2);
+            }
+        });
+
+        // 绘制节点
+        this.brain.nodes.forEach(n => {
+            this.ctx.beginPath();
+            this.ctx.arc(n.x, n.y, n.type === 'hidden' ? 8 : 10, 0, Math.PI * 2);
+            
+            if (n.type === 'input') this.ctx.fillStyle = '#4488ff';
+            else if (n.type === 'output') this.ctx.fillStyle = '#ffaa00';
+            else this.ctx.fillStyle = '#333';
+            
+            this.ctx.fill();
+            this.ctx.strokeStyle = '#fff';
+            this.ctx.lineWidth = 1;
+            this.ctx.stroke();
+
+            // 激活状态显示 (实时值)
+            if (n.value !== 0) {
+                this.ctx.beginPath();
+                this.ctx.arc(n.x, n.y, 4, 0, Math.PI*2);
+                this.ctx.fillStyle = n.value > 0 ? 'rgba(0,255,0,0.5)' : 'rgba(255,0,0,0.5)';
+                this.ctx.fill();
+            }
+
+            // 标签
+            this.ctx.fillStyle = '#aaa';
+            this.ctx.font = '10px Arial';
+            this.ctx.textAlign = 'center';
+            this.ctx.fillText(n.label, n.x, n.y - 12);
+        });
+
+        // 绘制拖拽线
+        if (this.linkingStart) {
+            // 需要鼠标位置，这里简化不画动态线，或者需要在 mousemove 里存一个全局 mousePos
+        }
+    }
+};
+
+// 辅助数学函数
+function distPointToSegment(px, py, x1, y1, x2, y2) {
+    const A = px - x1;
+    const B = py - y1;
+    const C = x2 - x1;
+    const D = y2 - y1;
+
+    const dot = A * C + B * D;
+    const len_sq = C * C + D * D;
+    let param = -1;
+    if (len_sq != 0) param = dot / len_sq;
+
+    let xx, yy;
+
+    if (param < 0) {
+        xx = x1; yy = y1;
+    } else if (param > 1) {
+        xx = x2; yy = y2;
+    } else {
+        xx = x1 + param * C;
+        yy = y1 + param * D;
+    }
+
+    const dx = px - xx;
+    const dy = py - yy;
+    return Math.sqrt(dx * dx + dy * dy);
+}
+
+// 全局交互
+let frameCount = 0;
+const game = new Game();
+
+// 点击画布选择生物
+document.getElementById('gameCanvas').addEventListener('click', (e) => {
+    if (ui.editorOpen) return; // 编辑器打开时不选
+    
+    const rect = game.canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    let clickedBug = null;
+    for (let b of game.bugs) {
+        if (dist(x, y, b.x, b.y) < b.radius + 5) {
+            clickedBug = b;
+            break;
+        }
+    }
+
+    if (clickedBug) {
+        ui.openEditor(clickedBug);
+    }
+});
+
+// 计时器更新帧计数
+setInterval(() => { frameCount++; }, 1000/60);
+
+</script>
+</body>
+</html>
